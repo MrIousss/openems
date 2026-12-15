@@ -1,0 +1,129 @@
+name: Generate and Verify SBOM
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      fail_on_discrepancies:
+        description: "Fail the workflow if SBOM completeness verification finds discrepancies"
+        type: boolean
+        required: false
+        default: false
+      skip_build:
+        description: "Skip Gradle build and reuse existing build/openems-*.jar (for local act runs)"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  sbom:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Java 25
+        if: inputs.skip_build != true
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: 'temurin'
+          java-version: '25'
+          cache: gradle
+
+      - name: Build Edge and Backend release JARs
+        if: inputs.skip_build != true
+        run: ./gradlew buildEdge buildBackend --console=plain --warn
+
+      - name: Cache Trivy DB
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/trivy
+          key: trivy-cache-${{ runner.os }}-v1
+
+      - name: Install Trivy
+        run: |
+          if ! command -v trivy >/dev/null 2>&1; then
+            curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/v0.76.2/contrib/install.sh \
+              | sh -s -- -b /usr/local/bin v0.76.2
+          fi
+          trivy --version
+
+      - name: Generate CycloneDX SBOMs
+        run: |
+          mkdir -p build/sbom
+          trivy rootfs --format cyclonedx --output build/sbom/openems-edge.cdx.json build/openems-edge.jar
+          trivy rootfs --format cyclonedx --output build/sbom/openems-backend.cdx.json build/openems-backend.jar
+          trivy fs --format cyclonedx --output build/sbom/openems-ui.cdx.json ui/package-lock.json
+
+      - name: Verify SBOM completeness against built JARs
+        env:
+          FAIL_ON_DISCREPANCIES: ${{ inputs.fail_on_discrepancies }}
+        run: |
+          EXTRA_ARGS=()
+          if [ "${FAIL_ON_DISCREPANCIES}" != "true" ]; then
+            EXTRA_ARGS+=(--no-fail)
+          fi
+
+          FAILED=0
+          python3 tools/sbom/verify_sbom.py \
+            --artifact build/openems-edge.jar \
+            --sbom build/sbom/openems-edge.cdx.json \
+            --markdown-output build/sbom/verify-edge.md \
+            --json-output build/sbom/verify-edge.json \
+            "${EXTRA_ARGS[@]}" || FAILED=1
+
+          python3 tools/sbom/verify_sbom.py \
+            --artifact build/openems-backend.jar \
+            --sbom build/sbom/openems-backend.cdx.json \
+            --markdown-output build/sbom/verify-backend.md \
+            --json-output build/sbom/verify-backend.json \
+            "${EXTRA_ARGS[@]}" || FAILED=1
+
+          if [ -f build/openems-ui.tar.xz ]; then
+            python3 tools/sbom/verify_sbom.py \
+              --artifact build/openems-ui.tar.xz \
+              --sbom build/sbom/openems-ui.cdx.json \
+              --markdown-output build/sbom/verify-ui.md \
+              --json-output build/sbom/verify-ui.json \
+              "${EXTRA_ARGS[@]}" || FAILED=1
+          fi
+
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            {
+              [ -f build/sbom/verify-edge.md ] && cat build/sbom/verify-edge.md
+              if [ -f build/sbom/verify-backend.md ]; then
+                echo ""
+                echo "---"
+                echo ""
+                cat build/sbom/verify-backend.md
+              fi
+              if [ -f build/sbom/verify-ui.md ]; then
+                echo ""
+                echo "---"
+                echo ""
+                cat build/sbom/verify-ui.md
+              fi
+            } >> "${GITHUB_STEP_SUMMARY}"
+          fi
+
+          exit "${FAILED}"
+
+      - name: Upload SBOMs and verification reports
+        if: ${{ !env.ACT && (success() || failure()) }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: openems-sbom-bundle
+          path: build/sbom/
+
+      - name: Attach SBOMs to GitHub Release
+        if: github.event_name == 'release'
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+        with:
+          files: |
+            build/sbom/openems-edge.cdx.json
+            build/sbom/openems-backend.cdx.json
+            build/sbom/openems-ui.cdx.json
