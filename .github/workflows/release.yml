@@ -113,8 +113,8 @@ jobs:
           set -euo pipefail
           mkdir -p sbom-out
           
-          trivy fs --format cyclonedx --output sbom-out/OpenEMS-backend.cdx.json build/openems-backend.jar
-          trivy fs --format cyclonedx --output sbom-out/OpenEMS-edge.cdx.json build/openems-edge.jar
+          trivy rootfs --format cyclonedx --output sbom-out/OpenEMS-backend.cdx.json build/openems-backend.jar
+          trivy rootfs --format cyclonedx --output sbom-out/OpenEMS-edge.cdx.json build/openems-edge.jar
           trivy fs --format cyclonedx --output sbom-out/OpenEMS-UI.cdx.json ui/package-lock.json
 
       - name: Upload SBOM build-artifacts
