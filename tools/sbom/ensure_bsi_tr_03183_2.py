@@ -99,6 +99,25 @@ def contains_bsi_field(result_sbom: Path, file_extension, bsi_field: str, bsi_va
     with open(result_sbom, "w") as f:
         json.dump(sbom, f, indent=2)
 
+def component_filename(result_sbom: Path):
+    with open(result_sbom, "r") as f:
+        sbom = json.load(f)
+
+    for component in sbom.get("components"):
+        if "properties" not in component:
+            component["properties"] = []
+
+        for property in component["properties"]:
+            if "FilePath" in property["name"]:
+                filename = property["value"].split("/")[-1]
+            if property["name"] == "bsi:component:filename" and property["value"] != "":
+                continue
+
+        component["properties"].append({"name": f"bsi:component:filename", "value": filename})
+
+    # Save updated SBOM
+    with open(result_sbom, "w") as f:
+        json.dump(sbom, f, indent=2)
 
 
 def main():
@@ -117,6 +136,7 @@ def main():
     contains_bsi_field(result_sbom, EXECUTABLE_EXTENSIONS, "executable", "executable", "non-executable")
     contains_bsi_field(result_sbom, EXECUTABLE_EXTENSIONS, "archive", "archive", "no archive")
     contains_bsi_field(result_sbom, EXECUTABLE_EXTENSIONS, "structured", "structured", "unstructured")
+    component_filename(result_sbom)
 
 
 if __name__ == "__main__":
