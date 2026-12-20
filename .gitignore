@@ -259,3 +259,24 @@ swt/
 /tools/build/
 /ui/build/
 __pycache__/
+!tools/debian/**
+
+### Docker - for Dev UI under WSL ###
+docker-compose.override.yml
+
+# Local agent notes
+.agents/
+
+# SWT
+swt/
+
+# Local Gradle build outputs
+/cnf/build/
+/doc/build/reports/
+/tools/build/
+/ui/build/
+__pycache__/
+
+# Local VS Code / Eclipse Buildship generated files
+.vscode/
+**/.settings/org.eclipse.buildship.core.prefs

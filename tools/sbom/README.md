@@ -4,8 +4,11 @@ This directory contains the tooling for generating CycloneDX SBOMs for OpenEMS a
 
 ## Files
 
-- `sbom_scanner.py` — Shared, standard-library-only Python 3 module for scanning built fat JARs (`SHA-1`/`SHA-256`/`SHA-512`, `MANIFEST.MF`, `pom.properties`, inlined classes, BSI properties), UI tarballs (`3rdpartylicenses.txt`), OpenEMS repo metadata (`cnf/pom.xml`, `io.openems.wrapper/*.bnd`, internal `@lib/*.jar`, `ui/package-lock.json` `SHA-512` & `resolved` URIs), and bidirectional JAR ↔ SBOM matching.
-- `verify_sbom.py` — Completeness verification CLI and report formatter composing `sbom_scanner.py` (with optional `--repo-root` to resolve missing wrapper upstream PURLs and vendored libs).
+- `ARCHITECTURE.md` — Technical documentation of OpenEMS fat JAR/UI/repo structures, CycloneDX SBOM format, BSI TR-03183-2 mapping, and matching strategy.
+- `sbom_common.py` — Shared stdlib-only primitives: CycloneDX JSON loading (preserving `raw` dicts), `SHA-1`/`SHA-256`/`SHA-512` hashing, PURL & version helpers.
+- `jar_scanner.py` — Java/OSGi fat JAR inspection, `MANIFEST.MF`/`pom.properties`/`.bnd`/`cnf/pom.xml` scanning, inlined class detection, and bidirectional JAR ↔ SBOM matching.
+- `ui_scanner.py` — Angular/npm UI archive (`3rdpartylicenses.txt`) and `ui/package-lock.json` (`SHA-512` + `resolved` URI) scanning and verification.
+- `verify_sbom.py` — Completeness verification CLI and Markdown/JSON report formatter composing `sbom_common`, `jar_scanner`, and `ui_scanner`.
 - `test_sbom_scanner.py` & `test_verify_sbom.py` — Unit tests (`unittest`).
 - `run_local_sbom.sh` — Local/offline wrapper mirroring `.github/workflows/sbom.yml`.
 - `../../.github/workflows/sbom.yml` — GitHub Actions workflow (`release: [published]` + `workflow_dispatch`) that builds Edge/Backend JARs, generates CycloneDX SBOMs with Trivy, verifies completeness, publishes the verification summary, and attaches the SBOMs to releases.
@@ -117,27 +120,30 @@ act workflow_dispatch \
 
 ---
 
-## Reusing `sbom_scanner.py` for BSI TR-03183-2 Enrichment (Story 6)
+## Reusing the Scanners for BSI TR-03183-2 Enrichment (Story 6)
 
-BSI TR-03183-2 v2.1.0 enrichment/validation scripts can import `sbom_scanner` directly instead of duplicating JAR, UI, or repo parsers:
+BSI TR-03183-2 v2.1.0 enrichment/validation scripts can import `sbom_common`, `jar_scanner`, and `ui_scanner` directly (see [`ARCHITECTURE.md`](ARCHITECTURE.md) for the exact JAR/UI/SBOM structures):
 
 ```python
 from pathlib import Path
-from sbom_scanner import extract_embedded_jars, load_sbom_document, match_jars_to_sbom, scan_repo_metadata
+from jar_scanner import extract_embedded_jars, match_jars_to_sbom, scan_java_repo_metadata
+from sbom_common import load_sbom_document
+from ui_scanner import scan_ui_lockfile
 
-repo = scan_repo_metadata(Path("."))
+java_repo = scan_java_repo_metadata(Path("."))
 jars = extract_embedded_jars(Path("build/openems-edge.jar"))
 raw_sbom, comps = load_sbom_document(Path("build/sbom/openems-edge.cdx.json"), "openems-edge.jar")
 matches = match_jars_to_sbom(jars, comps)
 
 for comp in comps:
-    if matched_jars := matches.component_matches.get(comp.index):
+    matched_jars = matches.component_matches.get(comp.index)
+    if matched_jars:
         jar = matched_jars[0]
         comp.raw.setdefault("hashes", []).append({"alg": "SHA-512", "content": jar.hashes["SHA-512"]})
         comp.raw.setdefault("properties", []).extend({"name": k, "value": v} for k, v in jar.bsi_properties.items())
 
-# Missing wrappers: repo["wrappers"][jar.bsn] -> upstream_purls, license, doc_url
-# UI lockfile SHA-512 & deployable URIs: repo["ui_packages"]["@angular/core@22.2.5"]
+# Missing Java wrappers: java_repo["wrappers"][jar.bsn] -> upstream_purls, license, doc_url
+# UI lockfile SHA-512 & deployable URIs: scan_ui_lockfile(Path("."))["@angular/core@22.2.5"]
 ```
 
 ---
@@ -147,7 +153,7 @@ for comp in comps:
 1. **Recursive Artifact Inspection:** Opens the fat JAR (`openems-edge.jar` / `openems-backend.jar`) as a ZIP archive and recursively extracts metadata for every embedded `.jar` (including nested JARs such as `jar/biz.aQute.launcher-7.5.0.jar/biz.aQute.launcher.pre.jar`):
    - Relative path inside the fat JAR
    - `SHA-1`, `SHA-256`, and `SHA-512` hashes
-   - `META-INF/MANIFEST.MF` (`Bundle-SymbolicName`, `Bundle-Version`, `Bundle-Name`, `Bundle-Vendor`, `Bundle-License`, `Bundle-DocURL`, `Fragment-Host`)
+   - `META-INF/MANIFEST.MF` (`Bundle-SymbolicName`, `Bundle-Version`, `Bundle-Vendor`, `Bundle-License`, `Bundle-DocURL`, `Fragment-Host`)
    - All embedded Maven `pom.properties` (`groupId`, `artifactId`, `version`)
 2. **Classification:** Classifies each embedded JAR consistently with `../../report.md`:
    - `external` — third-party libraries

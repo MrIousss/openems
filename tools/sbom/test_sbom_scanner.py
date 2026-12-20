@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for the shared tools/sbom/sbom_scanner.py module."""
+"""Unit tests for sbom_common.py, jar_scanner.py, and ui_scanner.py."""
 
 from __future__ import annotations
 
@@ -14,12 +14,14 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import sbom_scanner
+import jar_scanner
+import sbom_common
+import ui_scanner
 import verify_sbom
 from test_verify_sbom import build_fat_jar, build_jar_bytes, write_sbom
 
 
-class SbomScannerTests(unittest.TestCase):
+class ModularSbomScannerTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
@@ -60,7 +62,9 @@ class SbomScannerTests(unittest.TestCase):
             "packages": {
                 "": {"name": "openems-ui", "version": "2027.1.0-SNAPSHOT"},
                 "node_modules/@angular/core": {
-                    "version": "22.2.5", "license": "MIT", "integrity": sri,
+                    "version": "22.2.5",
+                    "license": "MIT",
+                    "integrity": sri,
                     "resolved": "https://registry.npmjs.org/@angular/core/-/core-22.2.5.tgz",
                 },
                 "node_modules/eslint": {"version": "9.0.0", "dev": True},
@@ -80,7 +84,7 @@ class SbomScannerTests(unittest.TestCase):
         )
         artifact = self.root / "openems-edge.jar"
         build_fat_jar(artifact, {"jar/a-1.0.0.jar": exec_jar, "jar/res-1.0.0.jar": res_jar})
-        by_name = {j.filename: j for j in sbom_scanner.extract_embedded_jars(artifact)}
+        by_name = {j.filename: j for j in jar_scanner.extract_embedded_jars(artifact)}
 
         self.assertEqual(by_name["a-1.0.0.jar"].bundle_version, "1.0.0")
         self.assertEqual(by_name["a-1.0.0.jar"].hashes["SHA-512"], hashlib.sha512(exec_jar).hexdigest())
@@ -92,7 +96,7 @@ class SbomScannerTests(unittest.TestCase):
         })
         self.assertEqual(by_name["res-1.0.0.jar"].bsi_properties["bsi:component:executable"], "non-executable")
 
-    def test_scan_repo_wrappers_ui_lockfile_and_traversal_guard(self) -> None:
+    def test_java_repo_scan_and_traversal_guard(self) -> None:
         repo = self._make_repo()
         outside = self.root / "secret.jar"
         outside.write_bytes(build_jar_bytes(extra_entries={"s.txt": b"secret"}))
@@ -100,37 +104,68 @@ class SbomScannerTests(unittest.TestCase):
         evil.mkdir()
         (evil / "bnd.bnd").write_text(f"Include-Resource: @../../secret.jar, @{outside}\n", encoding="utf-8")
 
-        meta = sbom_scanner.scan_repo_metadata(repo)
-        self.assertEqual(meta["wrappers"]["io.openems.wrapper.retrofit2"]["upstream_purls"], ["pkg:maven/com.squareup.retrofit2/retrofit@3.0.0"])
-        self.assertEqual(meta["wrappers"]["io.openems.wrapper.sdnotify"]["upstream_purls"], ["pkg:maven/info.faljse/SDNotify@1.6.0"])
-        self.assertEqual(list(meta["ui_packages"].keys()), ["@angular/core@22.2.5"])
-        self.assertEqual(meta["ui_packages"]["@angular/core@22.2.5"]["hashes"]["SHA-512"], hashlib.sha512(b"pkg").hexdigest())
+        meta = jar_scanner.scan_java_repo_metadata(repo)
+        self.assertEqual(
+            meta["wrappers"]["io.openems.wrapper.retrofit2"]["upstream_purls"],
+            ["pkg:maven/com.squareup.retrofit2/retrofit@3.0.0"],
+        )
+        self.assertEqual(
+            meta["wrappers"]["io.openems.wrapper.sdnotify"]["upstream_purls"],
+            ["pkg:maven/info.faljse/SDNotify@1.6.0"],
+        )
         for vlib in meta["internal_libs"]["io.openems.edge.evil"]:
             self.assertEqual(vlib["hashes"], {})
 
+    def test_ui_lockfile_scan_filters_dev_and_decodes_sha512(self) -> None:
+        repo = self._make_repo()
+        ui_pkgs = ui_scanner.scan_ui_lockfile(repo)
+        self.assertEqual(list(ui_pkgs.keys()), ["@angular/core@22.2.5"])
+        self.assertEqual(
+            ui_pkgs["@angular/core@22.2.5"]["hashes"]["SHA-512"],
+            hashlib.sha512(b"pkg").hexdigest(),
+        )
+        self.assertEqual(
+            ui_pkgs["@angular/core@22.2.5"]["resolved"],
+            "https://registry.npmjs.org/@angular/core/-/core-22.2.5.tgz",
+        )
+
     def test_bidirectional_match_and_repo_annotated_verification(self) -> None:
         repo = self._make_repo()
-        ext_jar = build_jar_bytes(manifest="Bundle-SymbolicName: com.example.foo\nBundle-Version: 1.0.0\n", extra_entries={"a/B.class": b"\x00"})
-        wrap_jar = build_jar_bytes(manifest="Bundle-SymbolicName: io.openems.wrapper.retrofit2\nBundle-Version: 3.0.0\n")
+        ext_jar = build_jar_bytes(
+            manifest="Bundle-SymbolicName: com.example.foo\nBundle-Version: 1.0.0\n",
+            extra_entries={"a/B.class": b"\x00"},
+        )
+        wrap_jar = build_jar_bytes(
+            manifest="Bundle-SymbolicName: io.openems.wrapper.retrofit2\nBundle-Version: 3.0.0\n"
+        )
         artifact = self.root / "openems-edge.jar"
         build_fat_jar(artifact, {"jar/foo-1.0.0.jar": ext_jar, "jar/io.openems.wrapper.retrofit2.jar": wrap_jar})
 
         sbom = self.root / "edge.cdx.json"
         write_sbom(sbom, [{
-            "type": "library", "group": "com.example", "name": "foo", "version": "1.0.0",
+            "type": "library",
+            "group": "com.example",
+            "name": "foo",
+            "version": "1.0.0",
             "purl": "pkg:maven/com.example/foo@1.0.0",
             "hashes": [{"alg": "SHA-512", "content": hashlib.sha512(ext_jar).hexdigest()}],
         }])
 
-        raw, comps = sbom_scanner.load_sbom_document(sbom, artifact.name)
-        matches = sbom_scanner.match_jars_to_sbom(sbom_scanner.extract_embedded_jars(artifact), comps)
+        raw, comps = sbom_common.load_sbom_document(sbom, artifact.name)
+        matches = jar_scanner.match_jars_to_sbom(jar_scanner.extract_embedded_jars(artifact), comps)
         self.assertEqual(matches.component_matches[0][0].path, "jar/foo-1.0.0.jar")
+
         # In-place mutation via comp.raw updates raw JSON for BSI enrichment.
-        comps[0].raw["properties"] = [{"name": k, "value": v} for k, v in matches.component_matches[0][0].bsi_properties.items()]
+        comps[0].raw["properties"] = [
+            {"name": k, "value": v} for k, v in matches.component_matches[0][0].bsi_properties.items()
+        ]
         self.assertEqual(raw["components"][0]["properties"][0]["value"], "foo-1.0.0.jar")
 
         report = verify_sbom.verify_sbom(artifact, sbom, repo_root=repo)
-        self.assertEqual(report.missing_wrappers[0]["repo_upstream_purls"], ["pkg:maven/com.squareup.retrofit2/retrofit@3.0.0"])
+        self.assertEqual(
+            report.missing_wrappers[0]["repo_upstream_purls"],
+            ["pkg:maven/com.squareup.retrofit2/retrofit@3.0.0"],
+        )
         self.assertIn("Resolved Upstream PURLs (Repo)", verify_sbom.format_markdown(report))
 
     def test_error_handling_non_dict_sbom_malformed_pom_and_missing_repo(self) -> None:
@@ -146,8 +181,14 @@ class SbomScannerTests(unittest.TestCase):
 
         with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(verify_sbom.main(["--artifact", str(artifact), "--sbom", str(arr_sbom)]), 2)
-            self.assertEqual(verify_sbom.main(["--artifact", str(artifact), "--sbom", str(ok_sbom), "--repo-root", str(self.root / "nope")]), 2)
-            self.assertEqual(verify_sbom.main(["--artifact", str(artifact), "--sbom", str(ok_sbom), "--repo-root", str(bad_repo)]), 2)
+            self.assertEqual(
+                verify_sbom.main(["--artifact", str(artifact), "--sbom", str(ok_sbom), "--repo-root", str(self.root / "nope")]),
+                2,
+            )
+            self.assertEqual(
+                verify_sbom.main(["--artifact", str(artifact), "--sbom", str(ok_sbom), "--repo-root", str(bad_repo)]),
+                2,
+            )
 
 
 if __name__ == "__main__":
