@@ -115,6 +115,7 @@ echo "==> Verifying Edge SBOM completeness..."
 python3 tools/sbom/verify_sbom.py \
   --artifact build/openems-edge.jar \
   --sbom "${OUTPUT_DIR}/openems-edge.cdx.json" \
+  --repo-root . \
   --markdown-output "${OUTPUT_DIR}/verify-edge.md" \
   --json-output "${OUTPUT_DIR}/verify-edge.json" \
   ${VERIFY_FLAGS[@]+"${VERIFY_FLAGS[@]}"} || FAILED=1
@@ -123,6 +124,7 @@ echo "==> Verifying Backend SBOM completeness..."
 python3 tools/sbom/verify_sbom.py \
   --artifact build/openems-backend.jar \
   --sbom "${OUTPUT_DIR}/openems-backend.cdx.json" \
+  --repo-root . \
   --markdown-output "${OUTPUT_DIR}/verify-backend.md" \
   --json-output "${OUTPUT_DIR}/verify-backend.json" \
   ${VERIFY_FLAGS[@]+"${VERIFY_FLAGS[@]}"} || FAILED=1

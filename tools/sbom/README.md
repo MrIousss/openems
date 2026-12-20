@@ -4,8 +4,9 @@ This directory contains the tooling for generating CycloneDX SBOMs for OpenEMS a
 
 ## Files
 
-- `verify_sbom.py` — Standalone Python 3 (standard library only) script that recursively inspects all embedded `.jar` files in a built fat JAR and compares them against a CycloneDX JSON SBOM.
-- `test_verify_sbom.py` — Unit tests for `verify_sbom.py` (`unittest`).
+- `sbom_scanner.py` — Shared, standard-library-only Python 3 module for scanning built fat JARs (`SHA-1`/`SHA-256`/`SHA-512`, `MANIFEST.MF`, `pom.properties`, inlined classes, BSI properties), UI tarballs (`3rdpartylicenses.txt`), OpenEMS repo metadata (`cnf/pom.xml`, `io.openems.wrapper/*.bnd`, internal `@lib/*.jar`, `ui/package-lock.json` `SHA-512` & `resolved` URIs), and bidirectional JAR ↔ SBOM matching.
+- `verify_sbom.py` — Completeness verification CLI and report formatter composing `sbom_scanner.py` (with optional `--repo-root` to resolve missing wrapper upstream PURLs and vendored libs).
+- `test_sbom_scanner.py` & `test_verify_sbom.py` — Unit tests (`unittest`).
 - `run_local_sbom.sh` — Local/offline wrapper mirroring `.github/workflows/sbom.yml`.
 - `../../.github/workflows/sbom.yml` — GitHub Actions workflow (`release: [published]` + `workflow_dispatch`) that builds Edge/Backend JARs, generates CycloneDX SBOMs with Trivy, verifies completeness, publishes the verification summary, and attaches the SBOMs to releases.
 
@@ -53,6 +54,7 @@ Generated files in `build/sbom/`:
 python3 tools/sbom/verify_sbom.py \
   --artifact build/openems-edge.jar \
   --sbom build/sbom/openems-edge.cdx.json \
+  --repo-root . \
   --markdown-output build/sbom/verify-edge.md \
   --json-output build/sbom/verify-edge.json
 ```
@@ -115,12 +117,37 @@ act workflow_dispatch \
 
 ---
 
+## Reusing `sbom_scanner.py` for BSI TR-03183-2 Enrichment (Story 6)
+
+BSI TR-03183-2 v2.1.0 enrichment/validation scripts can import `sbom_scanner` directly instead of duplicating JAR, UI, or repo parsers:
+
+```python
+from pathlib import Path
+from sbom_scanner import extract_embedded_jars, load_sbom_document, match_jars_to_sbom, scan_repo_metadata
+
+repo = scan_repo_metadata(Path("."))
+jars = extract_embedded_jars(Path("build/openems-edge.jar"))
+raw_sbom, comps = load_sbom_document(Path("build/sbom/openems-edge.cdx.json"), "openems-edge.jar")
+matches = match_jars_to_sbom(jars, comps)
+
+for comp in comps:
+    if matched_jars := matches.component_matches.get(comp.index):
+        jar = matched_jars[0]
+        comp.raw.setdefault("hashes", []).append({"alg": "SHA-512", "content": jar.hashes["SHA-512"]})
+        comp.raw.setdefault("properties", []).extend({"name": k, "value": v} for k, v in jar.bsi_properties.items())
+
+# Missing wrappers: repo["wrappers"][jar.bsn] -> upstream_purls, license, doc_url
+# UI lockfile SHA-512 & deployable URIs: repo["ui_packages"]["@angular/core@22.2.5"]
+```
+
+---
+
 ## How `verify_sbom.py` Works
 
 1. **Recursive Artifact Inspection:** Opens the fat JAR (`openems-edge.jar` / `openems-backend.jar`) as a ZIP archive and recursively extracts metadata for every embedded `.jar` (including nested JARs such as `jar/biz.aQute.launcher-7.5.0.jar/biz.aQute.launcher.pre.jar`):
    - Relative path inside the fat JAR
-   - `SHA-1` and `SHA-256` hashes
-   - `META-INF/MANIFEST.MF` (`Bundle-SymbolicName`, `Bundle-Version`, `Fragment-Host`)
+   - `SHA-1`, `SHA-256`, and `SHA-512` hashes
+   - `META-INF/MANIFEST.MF` (`Bundle-SymbolicName`, `Bundle-Version`, `Bundle-Name`, `Bundle-Vendor`, `Bundle-License`, `Bundle-DocURL`, `Fragment-Host`)
    - All embedded Maven `pom.properties` (`groupId`, `artifactId`, `version`)
 2. **Classification:** Classifies each embedded JAR consistently with `../../report.md`:
    - `external` — third-party libraries
@@ -128,7 +155,7 @@ act workflow_dispatch \
    - `internal` — OpenEMS first-party `io.openems.*` bundles
 3. **Multi-Strategy Matching:** Matches each embedded JAR against CycloneDX `components[]` via:
    1. Exact relative file path (`aquasecurity:trivy:FilePath`, `syft:location:*:path`, `bsi:component:filename`) — supports multi-module shaded JARs (e.g. `tribuo`, `pax-logging-log4j2`, `fastexcel`)
-   2. Exact `SHA-256` / `SHA-1` hash
+   2. Exact `SHA-512` / `SHA-256` / `SHA-1` hash
    3. Embedded Maven `groupId:artifactId` (when not conflicting with another component's explicit file path)
    4. `Bundle-SymbolicName` / filename stem fallback
    5. OSGi `Fragment-Host` resolution (marks fragment wrappers like `io.openems.wrapper.gson` as covered when their upstream host bundle `com.google.gson` is present and matched in the SBOM)

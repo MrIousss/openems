@@ -72,6 +72,7 @@ jobs:
           python3 tools/sbom/verify_sbom.py \
             --artifact build/openems-edge.jar \
             --sbom build/sbom/openems-edge.cdx.json \
+            --repo-root . \
             --markdown-output build/sbom/verify-edge.md \
             --json-output build/sbom/verify-edge.json \
             "${EXTRA_ARGS[@]}" || FAILED=1
@@ -79,6 +80,7 @@ jobs:
           python3 tools/sbom/verify_sbom.py \
             --artifact build/openems-backend.jar \
             --sbom build/sbom/openems-backend.cdx.json \
+            --repo-root . \
             --markdown-output build/sbom/verify-backend.md \
             --json-output build/sbom/verify-backend.json \
             "${EXTRA_ARGS[@]}" || FAILED=1

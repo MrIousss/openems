@@ -1,85 +1,63 @@
 #!/usr/bin/env python3
-"""Verify CycloneDX JSON SBOM completeness against an OpenEMS fat JAR.
+"""Verify CycloneDX JSON SBOM completeness against an OpenEMS fat JAR or UI archive.
 
-Pipeline:
-  1. Recursively unpack all embedded OSGi bundles/JARs from the artifact.
-  2. Parse the CycloneDX JSON SBOM components.
-  3. Match each embedded JAR to SBOM components (path -> hash -> Maven GAV -> name)
-     and resolve OSGi Fragment-Host wrappers.
-  4. Report missing external JARs, missing wrappers, internal bundles with inlined
-     third-party classes, version mismatches, and unmatched SBOM entries.
-
+Composes ``sbom_scanner.py`` (reusable by Story 6 BSI TR-03183-2 enrichment).
 Requires only the Python 3 standard library.
 """
 
 from __future__ import annotations
 
 import argparse
-import hashlib
-import io
 import json
 import os
-import re
 import sys
 import tarfile
-import urllib.parse
 import zipfile
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-VERSION_RE = re.compile(r"-(\d+(?:\.\d+)+(?:[._-][A-Za-z0-9._-]+)?)$")
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
 
+from sbom_scanner import (  # noqa: E402
+    TAR_EXTENSIONS,
+    VERSION_RE,
+    EmbeddedJar,
+    SbomComponent,
+    classify_jar,
+    extract_embedded_jars,
+    find_inlined_packages,
+    load_sbom,
+    match_jars_to_sbom,
+    parse_manifest,
+    parse_pom_properties,
+    parse_purl,
+    scan_repo_metadata,
+    scan_ui_tarball,
+    versions_compatible,
+)
 
-# ---------------------------------------------------------------------------
-# 1. Data models
-# ---------------------------------------------------------------------------
-
-
-@dataclass
-class EmbeddedJar:
-    """Metadata extracted from a single .jar embedded inside the fat JAR."""
-
-    path: str
-    filename: str
-    category: str  # "external" | "wrapper" | "internal"
-    hashes: dict[str, str]
-    bsn: str | None = None
-    bundle_version: str | None = None
-    fragment_host: str | None = None
-    maven_gavs: list[tuple[str, str, str]] = field(default_factory=list)  # (group, artifact, version)
-    inlined_packages: list[str] = field(default_factory=list)
-    inlined_class_count: int = 0
-
-    @property
-    def version(self) -> str:
-        if len(self.maven_gavs) == 1 and self.maven_gavs[0][2]:
-            return self.maven_gavs[0][2]
-        if self.bundle_version:
-            return self.bundle_version
-        match = VERSION_RE.search(self.filename.removesuffix(".jar"))
-        return match.group(1) if match else "unknown"
-
-
-@dataclass
-class SbomComponent:
-    """Normalized entry from CycloneDX components[]."""
-
-    index: int
-    group: str
-    name: str
-    version: str
-    purl: str
-    hashes: dict[str, str]
-    file_paths: list[str]
-
-    @property
-    def label(self) -> str:
-        if self.purl:
-            return self.purl
-        prefix = f"{self.group}:" if self.group else ""
-        suffix = f"@{self.version}" if self.version else ""
-        return f"{prefix}{self.name}{suffix}"
+__all__ = [
+    "VERSION_RE",
+    "EmbeddedJar",
+    "SbomComponent",
+    "VerificationReport",
+    "classify_jar",
+    "extract_embedded_jars",
+    "find_inlined_packages",
+    "format_markdown",
+    "format_ui_markdown",
+    "load_sbom",
+    "main",
+    "parse_manifest",
+    "parse_pom_properties",
+    "parse_purl",
+    "verify_sbom",
+    "verify_ui_tarball",
+    "versions_compatible",
+]
 
 
 @dataclass
@@ -115,271 +93,54 @@ class VerificationReport:
         )
 
 
-# ---------------------------------------------------------------------------
-# 2. Artifact inspection (JAR / ZIP)
-# ---------------------------------------------------------------------------
-
-
-def parse_manifest(raw: bytes) -> dict[str, str]:
-    """Parse META-INF/MANIFEST.MF, unfolding 72-byte continuation lines."""
-    lines: list[str] = []
-    for line in raw.decode("utf-8", errors="replace").splitlines():
-        if line.startswith(" ") and lines:
-            lines[-1] += line[1:]
-        else:
-            lines.append(line)
-    return {k.strip(): v.strip() for line in lines if ":" in line for k, v in [line.split(":", 1)]}
-
-
-def parse_pom_properties(raw: bytes) -> tuple[str, str, str] | None:
-    """Extract (groupId, artifactId, version) from a Maven pom.properties file."""
-    props = {
-        k.strip(): v.strip()
-        for line in raw.decode("utf-8", errors="replace").splitlines()
-        if "=" in line and not line.lstrip().startswith("#")
-        for k, v in [line.split("=", 1)]
-    }
-    g, a, v = props.get("groupId", ""), props.get("artifactId", ""), props.get("version", "")
-    return (g, a, v) if g and a else None
-
-
-def classify_jar(filename: str, bsn: str | None) -> str:
-    """Classify an embedded JAR as 'wrapper', 'internal', or 'external'."""
-    names = [n for n in (filename, bsn) if n]
-    if any(n.startswith("io.openems.wrapper.") for n in names):
-        return "wrapper"
-    return "internal" if any(n.startswith("io.openems.") for n in names) else "external"
-
-
-def find_inlined_packages(entries: list[str]) -> tuple[list[str], int]:
-    """Find non-io.openems .class packages inlined inside an internal bundle."""
-    pkgs: set[str] = set()
-    count = 0
-    for name in entries:
-        if not name.endswith(".class") or name.startswith(("io/openems/", "META-INF/")) or name == "module-info.class":
-            continue
-        parts = name.split("/")[:-1]
-        if not parts:
-            continue
-        count += 1
-        # Keep 3 segments for io.github.<org> / io.gitlab.<org>, otherwise 2 (e.g. com.dalsemi).
-        depth = 3 if len(parts) >= 3 and parts[1] in ("github", "gitlab") else min(2, len(parts))
-        pkgs.add(".".join(parts[:depth]))
-    return sorted(pkgs), count
-
-
-def extract_embedded_jars(artifact_path: Path) -> list[EmbeddedJar]:
-    """Recursively inspect every .jar inside a fat JAR (including nested JARs)."""
-    results: list[EmbeddedJar] = []
-
-    def walk_zip(zf: zipfile.ZipFile, prefix: str) -> None:
-        for entry in sorted(n for n in zf.namelist() if n.endswith(".jar")):
-            full_path = f"{prefix}/{entry}" if prefix else entry
-            data = zf.read(entry)
-            filename = os.path.basename(entry)
-            bsn = bundle_ver = frag_host = None
-            gavs: list[tuple[str, str, str]] = []
-            inlined_pkgs: list[str] = []
-            inlined_count = 0
-
-            try:
-                with zipfile.ZipFile(io.BytesIO(data)) as inner:
-                    names = inner.namelist()
-                    if "META-INF/MANIFEST.MF" in names:
-                        mf = parse_manifest(inner.read("META-INF/MANIFEST.MF"))
-                        bsn = mf.get("Bundle-SymbolicName", "").split(";", 1)[0].strip() or None
-                        bundle_ver = mf.get("Bundle-Version")
-                        frag_host = mf.get("Fragment-Host", "").split(";", 1)[0].strip() or None
-
-                    # Some wrappers store pom.properties under OSGI-OPT/src/META-INF/maven/.
-                    gavs = list(dict.fromkeys(
-                        gav for p in sorted(n for n in names if n.endswith("pom.properties"))
-                        if (gav := parse_pom_properties(inner.read(p)))
-                    ))
-
-                    category = classify_jar(filename, bsn)
-                    if category == "internal":
-                        inlined_pkgs, inlined_count = find_inlined_packages(names)
-
-                    walk_zip(inner, full_path)  # Also discover nested JARs (e.g. launcher.pre.jar).
-            except zipfile.BadZipFile:
-                category = classify_jar(filename, bsn)
-
-            results.append(EmbeddedJar(
-                path=full_path,
-                filename=filename,
-                category=category,
-                hashes={"SHA-1": hashlib.sha1(data).hexdigest(), "SHA-256": hashlib.sha256(data).hexdigest()},
-                bsn=bsn,
-                bundle_version=bundle_ver,
-                fragment_host=frag_host,
-                maven_gavs=gavs,
-                inlined_packages=inlined_pkgs,
-                inlined_class_count=inlined_count,
-            ))
-
-    with zipfile.ZipFile(artifact_path) as root_zf:
-        walk_zip(root_zf, "")
-    return results
-
-
-# ---------------------------------------------------------------------------
-# 3. SBOM loading & matching
-# ---------------------------------------------------------------------------
-
-
-def parse_purl(purl: str) -> tuple[str, str, str]:
-    """Extract (group, name, version) from a Package URL."""
-    if not purl.startswith("pkg:"):
-        return "", "", ""
-    core = purl.split("?", 1)[0].split("#", 1)[0]
-    rest = core.split("/", 1)[1] if "/" in core else ""
-    last_slash = rest.rfind("/")
-    last_at = rest.rfind("@")
-    if last_at > last_slash:
-        rest, ver = rest[:last_at], rest[last_at + 1 :]
-    else:
-        ver = ""
-    group, name = rest.rsplit("/", 1) if "/" in rest else ("", rest)
-    return urllib.parse.unquote(group), urllib.parse.unquote(name), urllib.parse.unquote(ver)
-
-
-def load_sbom(sbom_path: Path, artifact_filename: str) -> tuple[str, list[SbomComponent]]:
-    """Load CycloneDX JSON components and normalize tool-specific file path properties."""
-    data = json.loads(sbom_path.read_text(encoding="utf-8"))
-    if data.get("bomFormat") != "CycloneDX":
-        raise ValueError(f"Expected bomFormat='CycloneDX' in {sbom_path}, got {data.get('bomFormat')!r}")
-
-    prefix = f"{artifact_filename}/"
-    components: list[SbomComponent] = []
-    for idx, c in enumerate(data.get("components", [])):
-        if not isinstance(c, dict):
-            continue
-        purl = str(c.get("purl") or "")
-        pg, pn, pv = parse_purl(purl)
-        hashes = {
-            str(h["alg"]).upper().replace("_", "-"): str(h["content"]).lower()
-            for h in c.get("hashes") or [] if h.get("alg") and h.get("content")
-        }
-        paths = [
-            re.sub(r"^(?:\./)+", "", str(p["value"]).strip()).lstrip("/").removeprefix(prefix)
-            for p in c.get("properties") or []
-            if p.get("value") and (
-                p.get("name") in ("aquasecurity:trivy:FilePath", "bsi:component:filename")
-                or (str(p.get("name", "")).startswith("syft:location:") and str(p.get("name", "")).endswith(":path"))
-            )
-        ]
-        components.append(SbomComponent(
-            idx, str(c.get("group") or pg), str(c.get("name") or pn), str(c.get("version") or pv), purl, hashes, paths
-        ))
-    return str(data.get("specVersion", "unknown")), components
-
-
-def versions_compatible(a: str, b: str) -> bool:
-    """Compare versions while tolerating OSGi qualifier formatting (e.g. 33.8.0-jre vs 33.8.0.jre)."""
-    if not a or not b or a == "unknown":
-        return True
-    na, nb = re.sub(r"[-_]", ".", a.strip()), re.sub(r"[-_]", ".", b.strip())
-    return na == nb or na.startswith(nb + ".") or nb.startswith(na + ".")
-
-
-def verify_sbom(artifact_path: Path, sbom_path: Path, include_internal: bool = False) -> VerificationReport:
+def verify_sbom(
+    artifact_path: Path,
+    sbom_path: Path,
+    include_internal: bool = False,
+    repo_root: Path | None = None,
+) -> VerificationReport:
     """Compare all embedded JARs in artifact_path against sbom_path."""
     embedded_jars = extract_embedded_jars(artifact_path)
     spec_version, sbom_components = load_sbom(sbom_path, artifact_path.name)
+    matches = match_jars_to_sbom(embedded_jars, sbom_components)
+    repo = scan_repo_metadata(repo_root) if repo_root is not None else None
 
-    # Index SBOM components for fast lookup across all matching strategies.
-    by_path: dict[str, list[SbomComponent]] = {}
-    by_hash: dict[tuple[str, str], list[SbomComponent]] = {}
-    by_ga: dict[tuple[str, str], list[SbomComponent]] = {}
-    by_name: dict[str, list[SbomComponent]] = {}
-    for comp in sbom_components:
-        for p in comp.file_paths:
-            by_path.setdefault(p, []).append(comp)
-        for alg, digest in comp.hashes.items():
-            by_hash.setdefault((alg, digest), []).append(comp)
-        if comp.group and comp.name:
-            by_ga.setdefault((comp.group.lower(), comp.name.lower()), []).append(comp)
-        if comp.name:
-            by_name.setdefault(comp.name.lower(), []).append(comp)
-
-    def conflicts_with_path(comp: SbomComponent, jar_path: str) -> bool:
-        """True if an SBOM component explicitly points to a different JAR."""
-        if not comp.file_paths:
-            return False
-        base = os.path.basename(jar_path)
-        return jar_path not in comp.file_paths and base not in {os.path.basename(p) for p in comp.file_paths}
-
-    def match_jar(jar: EmbeddedJar) -> list[tuple[SbomComponent, str]]:
-        """Try matching strategies from strongest to weakest signal."""
-        if hits := by_path.get(jar.path):
-            return [(c, "file_path") for c in hits]
-        for alg in ("SHA-256", "SHA-1"):
-            if hits := by_hash.get((alg, jar.hashes[alg])):
-                return [(c, alg.lower()) for c in hits]
-        gav_hits = [
-            (c, "maven_gav")
-            for g, a, _ in jar.maven_gavs
-            for c in by_ga.get((g.lower(), a.lower()), [])
-            if not conflicts_with_path(c, jar.path)
-        ]
-        if gav_hits:
-            return gav_hits
-        stem = VERSION_RE.sub("", jar.filename.removesuffix(".jar")).lower()
-        for cand in dict.fromkeys(([jar.bsn.lower()] if jar.bsn else []) + [stem]):
-            eligible = [c for c in by_name.get(cand, []) if not conflicts_with_path(c, jar.path)]
-            if eligible:
-                return [(c, "name_fallback") for c in eligible]
-        return []
-
-    matched_comp_ids: set[int] = set()
-    matched_hosts: set[str] = set()
-    unmatched: list[EmbeddedJar] = []
-    version_mismatches: list[dict[str, Any]] = []
     totals = {"external": 0, "wrapper": 0, "internal": 0}
     matched = {"external": 0, "wrapper": 0, "internal": 0}
-
-    # Pass 1: Direct matching + version consistency check + inlined third-party check on internal bundles.
     inlined_third_party: list[dict[str, Any]] = []
+    version_mismatches: list[dict[str, Any]] = []
+
     for jar in embedded_jars:
         totals[jar.category] += 1
         if jar.category == "internal" and jar.inlined_packages:
-            inlined_third_party.append({
+            entry: dict[str, Any] = {
                 "path": jar.path,
                 "bundle_symbolic_name": jar.bsn,
                 "packages": jar.inlined_packages,
                 "class_count": jar.inlined_class_count,
-            })
-        hits = match_jar(jar)
-        if not hits:
-            unmatched.append(jar)
-            continue
+            }
+            if repo and jar.bsn and (libs := repo["internal_libs"].get(jar.bsn)):
+                entry["vendored_libs"] = [lib["path"] for lib in libs]
+            inlined_third_party.append(entry)
 
-        matched[jar.category] += 1
-        if jar.bsn:
-            matched_hosts.add(jar.bsn)
-
-        gav_versions = {(g.lower(), a.lower()): v for g, a, v in jar.maven_gavs if v}
-        for comp, reason in hits:
-            matched_comp_ids.add(comp.index)
-            expected = gav_versions.get((comp.group.lower(), comp.name.lower()), jar.version if len(jar.maven_gavs) <= 1 else "")
-            if expected and comp.version and not versions_compatible(expected, comp.version):
-                version_mismatches.append({
-                    "jar_path": jar.path,
-                    "jar_category": jar.category,
-                    "artifact_version": expected,
-                    "sbom_component": comp.label,
-                    "sbom_version": comp.version,
-                    "match_reason": reason,
-                })
-
-    # Pass 2: Resolve OSGi Fragment-Host wrappers (e.g. io.openems.wrapper.gson -> com.google.gson).
-    missing: dict[str, list[dict[str, Any]]] = {"external": [], "wrapper": [], "internal": []}
-    for jar in unmatched:
-        if jar.fragment_host and jar.fragment_host in matched_hosts:
+        if hits := matches.jar_matches.get(jar.path):
             matched[jar.category] += 1
-            continue
-        missing[jar.category].append({
+            for comp, reason, expected in hits:
+                if expected and comp.version and not versions_compatible(expected, comp.version):
+                    version_mismatches.append({
+                        "jar_path": jar.path,
+                        "jar_category": jar.category,
+                        "artifact_version": expected,
+                        "sbom_component": comp.label,
+                        "sbom_version": comp.version,
+                        "match_reason": reason,
+                    })
+        elif jar.path in matches.fragment_covered:
+            matched[jar.category] += 1
+
+    missing: dict[str, list[dict[str, Any]]] = {"external": [], "wrapper": [], "internal": []}
+    for jar in matches.unmatched_jars:
+        item: dict[str, Any] = {
             "path": jar.path,
             "filename": jar.filename,
             "bundle_symbolic_name": jar.bsn,
@@ -387,14 +148,17 @@ def verify_sbom(artifact_path: Path, sbom_path: Path, include_internal: bool = F
             "version": jar.version,
             "maven_gavs": [f"{g}:{a}:{v}" for g, a, v in jar.maven_gavs],
             "sha1": jar.hashes["SHA-1"],
-        })
+            "sha512": jar.hashes["SHA-512"],
+        }
+        if repo and jar.category == "wrapper" and jar.bsn and (w := repo["wrappers"].get(jar.bsn)):
+            item["repo_upstream_purls"] = w["upstream_purls"]
+            if w["license"]:
+                item["repo_license"] = w["license"]
+        missing[jar.category].append(item)
 
-    # Reverse check: SBOM components that did not match any embedded JAR.
-    jar_filenames = {j.filename for j in embedded_jars}
     extra_sbom = [
         {"component": c.label, "group": c.group, "name": c.name, "version": c.version, "file_paths": c.file_paths}
-        for c in sbom_components
-        if c.index not in matched_comp_ids and not any(os.path.basename(fp) in jar_filenames for fp in c.file_paths)
+        for c in matches.unmatched_components
     ]
 
     return VerificationReport(
@@ -410,9 +174,22 @@ def verify_sbom(artifact_path: Path, sbom_path: Path, include_internal: bool = F
     )
 
 
-# ---------------------------------------------------------------------------
-# 4. Markdown report formatting & CLI
-# ---------------------------------------------------------------------------
+def verify_ui_tarball(artifact_path: Path, sbom_path: Path) -> dict[str, Any]:
+    """Compare packages in a UI archive's 3rdpartylicenses.txt against a CycloneDX UI SBOM."""
+    spec_version, sbom_components = load_sbom(sbom_path, artifact_path.name)
+    sbom_names = {f"{c.group}/{c.name}" if c.group else c.name for c in sbom_components}
+    bundled_pkgs = list(scan_ui_tarball(artifact_path).keys())
+    missing = [p for p in bundled_pkgs if p not in sbom_names]
+    return {
+        "artifact": str(artifact_path),
+        "sbom": str(sbom_path),
+        "sbom_spec_version": spec_version,
+        "total_sbom_components": len(sbom_components),
+        "total_bundled_packages": len(bundled_pkgs),
+        "matched_bundled_packages": len(bundled_pkgs) - len(missing),
+        "missing_bundled_packages": missing,
+        "has_discrepancies": bool(missing),
+    }
 
 
 def pct(part: int, total: int) -> str:
@@ -463,54 +240,41 @@ def format_markdown(r: VerificationReport) -> str:
         f"- Missing internal OpenEMS bundles ({'checked' if r.include_internal else 'informational'}): **{len(r.missing_internal)}**",
     ]
 
-    def missing_rows(items: list[dict[str, Any]]) -> list[list[str]]:
+    def missing_rows(items: list[dict[str, Any]], with_purls: bool = False) -> list[list[str]]:
         return [
             [
                 f"`{i['path']}`",
                 f"`{i['bundle_symbolic_name']}`" if i["bundle_symbolic_name"] else "—",
                 f"`{i['version']}`",
                 ", ".join(f"`{g}`" for g in i["maven_gavs"]) or "—",
+                *([", ".join(f"`{p}`" for p in i.get("repo_upstream_purls", [])) or "—"] if with_purls else []),
             ]
             for i in items
         ]
 
     lines += md_table("Missing External Third-Party JARs", ["Embedded Path", "Bundle-SymbolicName", "Version", "Maven GAVs"], missing_rows(r.missing_external))
-    lines += md_table("Missing OpenEMS Wrapper Bundles", ["Embedded Path", "Bundle-SymbolicName", "Version", "Embedded Maven GAVs"], missing_rows(r.missing_wrappers))
-    lines += md_table(
-        "Internal Bundles with Inlined Third-Party Packages",
-        ["Embedded Path", "Bundle-SymbolicName", "Inlined Packages", "Class Files"],
-        [[f"`{i['path']}`", f"`{i['bundle_symbolic_name']}`" if i["bundle_symbolic_name"] else "—", ", ".join(f"`{p}`" for p in i["packages"]), str(i["class_count"])] for i in r.inlined_third_party],
-    )
+    has_purls = any("repo_upstream_purls" in i for i in r.missing_wrappers)
+    w_hdr = ["Embedded Path", "Bundle-SymbolicName", "Version", "Embedded Maven GAVs", *(["Resolved Upstream PURLs (Repo)"] if has_purls else [])]
+    lines += md_table("Missing OpenEMS Wrapper Bundles", w_hdr, missing_rows(r.missing_wrappers, with_purls=has_purls))
+
+    has_vlibs = any("vendored_libs" in i for i in r.inlined_third_party)
+    i_hdr = ["Embedded Path", "Bundle-SymbolicName", "Inlined Packages", "Class Files", *(["Vendored Libs (Repo)"] if has_vlibs else [])]
+    i_rows = [
+        [
+            f"`{i['path']}`",
+            f"`{i['bundle_symbolic_name']}`" if i["bundle_symbolic_name"] else "—",
+            ", ".join(f"`{p}`" for p in i["packages"]),
+            str(i["class_count"]),
+            *([", ".join(f"`{v}`" for v in i.get("vendored_libs", [])) or "—"] if has_vlibs else []),
+        ]
+        for i in r.inlined_third_party
+    ]
+    lines += md_table("Internal Bundles with Inlined Third-Party Packages", i_hdr, i_rows)
     lines += md_table("Version Mismatches", ["Embedded Path", "Artifact Version", "SBOM Component", "SBOM Version", "Match Strategy"], [[f"`{m['jar_path']}`", f"`{m['artifact_version']}`", f"`{m['sbom_component']}`", f"`{m['sbom_version']}`", f"`{m['match_reason']}`"] for m in r.version_mismatches])
     lines += md_table("Extra / Unmatched SBOM Components", ["SBOM Component", "Version", "Reported File Paths"], [[f"`{c['component']}`", f"`{c['version']}`", ", ".join(f"`{p}`" for p in c["file_paths"]) or "—"] for c in r.extra_sbom_components])
     if r.include_internal:
         lines += md_table(f"Missing Internal OpenEMS Bundles ({len(r.missing_internal)})", ["Embedded Path", "Bundle-SymbolicName", "Version"], [[f"`{i['path']}`", f"`{i['bundle_symbolic_name']}`" if i["bundle_symbolic_name"] else "—", f"`{i['version']}`"] for i in r.missing_internal])
     return "\n".join(lines) + "\n"
-
-
-def verify_ui_tarball(artifact_path: Path, sbom_path: Path) -> dict[str, Any]:
-    """Compare packages in a UI archive's 3rdpartylicenses.txt against a CycloneDX UI SBOM."""
-    spec_version, sbom_components = load_sbom(sbom_path, artifact_path.name)
-    sbom_names = {f"{c.group}/{c.name}" if c.group else c.name for c in sbom_components}
-
-    with tarfile.open(artifact_path) as tf:
-        lic_member = next((m for m in tf.getmembers() if m.isfile() and os.path.basename(m.name) == "3rdpartylicenses.txt"), None)
-        if not lic_member or not (fh := tf.extractfile(lic_member)):
-            raise ValueError(f"3rdpartylicenses.txt not found inside {artifact_path}")
-        txt = fh.read().decode("utf-8", errors="replace")
-
-    bundled_pkgs = sorted(set(re.findall(r"^Package:\s*(.+?)\s*$", txt, re.MULTILINE)))
-    missing = [p for p in bundled_pkgs if p not in sbom_names]
-    return {
-        "artifact": str(artifact_path),
-        "sbom": str(sbom_path),
-        "sbom_spec_version": spec_version,
-        "total_sbom_components": len(sbom_components),
-        "total_bundled_packages": len(bundled_pkgs),
-        "matched_bundled_packages": len(bundled_pkgs) - len(missing),
-        "missing_bundled_packages": missing,
-        "has_discrepancies": bool(missing),
-    }
 
 
 def format_ui_markdown(r: dict[str, Any]) -> str:
@@ -531,6 +295,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Verify CycloneDX JSON SBOM completeness against an OpenEMS JAR or UI tar archive.")
     parser.add_argument("--artifact", required=True, type=Path, help="Path to built fat JAR or UI .tar.xz archive.")
     parser.add_argument("--sbom", required=True, type=Path, help="Path to CycloneDX JSON SBOM.")
+    parser.add_argument("--repo-root", type=Path, help="Optional OpenEMS repo root to resolve missing wrapper PURLs and vendored libs.")
     parser.add_argument("--include-internal", action="store_true", help="Also fail on missing io.openems.* bundles (JARs only).")
     parser.add_argument("--markdown-output", type=Path, help="Optional Markdown report output path.")
     parser.add_argument("--json-output", type=Path, help="Optional JSON report output path.")
@@ -541,20 +306,18 @@ def main(argv: list[str] | None = None) -> int:
         if not path.is_file():
             print(f"Error: {label} not found: {path}", file=sys.stderr)
             return 2
+    if args.repo_root is not None and not args.repo_root.is_dir():
+        print(f"Error: repo root not found: {args.repo_root}", file=sys.stderr)
+        return 2
 
-    is_tar = any(args.artifact.name.endswith(ext) for ext in (".tar.xz", ".tar.gz", ".tgz", ".tar"))
     try:
-        if is_tar:
+        if any(args.artifact.name.endswith(ext) for ext in TAR_EXTENSIONS):
             ui_report = verify_ui_tarball(args.artifact, args.sbom)
-            markdown = format_ui_markdown(ui_report)
-            payload: dict[str, Any] = ui_report
-            has_discrepancies = ui_report["has_discrepancies"]
+            markdown, payload, has_discrepancies = format_ui_markdown(ui_report), ui_report, ui_report["has_discrepancies"]
         else:
-            report = verify_sbom(args.artifact, args.sbom, include_internal=args.include_internal)
-            markdown = format_markdown(report)
-            payload = asdict(report)
-            has_discrepancies = report.has_discrepancies
-    except (zipfile.BadZipFile, tarfile.TarError, json.JSONDecodeError, ValueError) as exc:
+            report = verify_sbom(args.artifact, args.sbom, include_internal=args.include_internal, repo_root=args.repo_root)
+            markdown, payload, has_discrepancies = format_markdown(report), asdict(report), report.has_discrepancies
+    except (zipfile.BadZipFile, tarfile.TarError, json.JSONDecodeError, ValueError, OSError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
 
