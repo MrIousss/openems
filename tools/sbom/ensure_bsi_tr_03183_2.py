@@ -39,7 +39,7 @@ def sha512_file(path: Path) -> str:
 
 # Reads the bytes of the file the path points to. The path is a chain of containers,
 # e.g. ["jar/biz.aQute.launcher-7.5.0.jar", "biz.aQute.launcher.pre.jar"]
-def read_by_path(archive: zipfile.ZipFile, parts: list[str]) -> bytes | None:
+def read_by_path(archive: zipfile.ZipFile, parts: list[str]):
     names = set(archive.namelist())
     for end in range(1, len(parts) + 1):
         entry = "/".join(parts[:end])
@@ -69,8 +69,6 @@ def add_sha512(component: dict, digest: str) -> None:
     if not any(hash.get("alg") == "SHA-512" for hash in hashes):
         hashes.append({"alg": "SHA-512", "content": digest})
 
-
-# TODO Is only for the main jar not for each individually
 
 # Adding the hash information to each component in the SBOM
 def add_hash_to_sbom(sbom: dict, jar: Path):
