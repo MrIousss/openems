@@ -1,19 +1,18 @@
+import hashlib
+import io
 import json
 import sys
 from pathlib import Path
-import hashlib
 import zipfile
-import io
 
 EXECUTABLE_EXTENSIONS = (".exe", ".dll", ".so", ".dylib", ".bin", ".elf", ".bat", ".sh", ".ps1")
-ARCHIVE_EXTENSIONS = (".jar", ".war", ".ear", ".zip", ".tar", ".tgz", ".gz", ".bz2", ".xz", ".7z", ".rar", ".whl",
-                      ".deb", ".rpm", ".nupkg")
-STRUCTURED_EXTENSIONS = ARCHIVE_EXTENSIONS + (".json", ".xml", ".yaml", ".yml", ".toml", ".class", ".elf", ".exe",
-                                              ".dll", ".so", ".dylib")
+ARCHIVE_EXTENSIONS = (".jar", ".war", ".ear", ".zip", ".tar", ".tgz", ".gz", ".bz2", ".xz", ".7z", ".rar", ".whl", ".deb", ".rpm", ".nupkg")
+STRUCTURED_EXTENSIONS = ARCHIVE_EXTENSIONS + (".json", ".xml", ".yaml", ".yml", ".toml", ".class", ".elf", ".exe", ".dll", ".so", ".dylib")
 
 def load_sbom(trivy_sbom: Path) -> dict:
     with open(trivy_sbom, "r") as sbom:
         return json.load(sbom)
+
 
 def save_changes_to_sbom(result_sbom: Path, sbom: dict) -> None:
     with open(result_sbom, "w") as file:
@@ -39,7 +38,7 @@ def sha512_file(path: Path) -> str:
 
 # Reads the bytes of the file the path points to. The path is a chain of containers,
 # e.g. ["jar/biz.aQute.launcher-7.5.0.jar", "biz.aQute.launcher.pre.jar"]
-def read_by_path(archive: zipfile.ZipFile, parts: list[str]):
+def read_by_path(archive: zipfile.ZipFile, parts: list[str]) -> bytes | None:
     names = set(archive.namelist())
     for end in range(1, len(parts) + 1):
         entry = "/".join(parts[:end])
@@ -58,7 +57,7 @@ def read_by_path(archive: zipfile.ZipFile, parts: list[str]):
         except zipfile.BadZipFile:
             continue
 
-        return found if found is not None else None
+        return found
     return None
 
 
@@ -66,12 +65,15 @@ def read_by_path(archive: zipfile.ZipFile, parts: list[str]):
 def add_sha512(component: dict, digest: str) -> None:
     hashes = component.setdefault("hashes", [])
 
-    if not any(hash.get("alg") == "SHA-512" for hash in hashes):
+    existing_hash = next((hash for hash in hashes if hash.get("alg") == "SHA-512"), None)
+    if not existing_hash:
         hashes.append({"alg": "SHA-512", "content": digest})
+    else:
+        existing_hash["content"] = digest
 
 
 # Adding the hash information to each component in the SBOM
-def add_hash_to_sbom(sbom: dict, jar: Path):
+def add_hash_to_sbom(sbom: dict, jar: Path) -> None:
     jar_digest = sha512_file(jar)
 
     # Add hash to the outer jar (e.g. openems-backend.jar)
@@ -103,16 +105,14 @@ def add_hash_to_sbom(sbom: dict, jar: Path):
 
 
 # Can either be "declared" or "concluded". If no license information is available, it should be set to "concluded".
-def distribution_licences(sbom: dict):
+def distribution_licences(sbom: dict) -> None:
     # Add license to the outer jar (e.g. openems-backend.jar)
     if sbom["metadata"]["component"] and not sbom["metadata"]["component"].get("licenses"):
         sbom["metadata"]["component"]["licenses"] = [{"license": {"acknowledgement": "concluded"}}]
 
-    components = sbom.get("components")
-    if components:
-        for component in components:
-            if not component.get("licenses"):
-                component["licenses"] = [{"license": {"acknowledgement": "concluded"}}]
+    for component in sbom["components"]:
+        if not component.get("licenses"):
+            component["licenses"] = [{"license": {"acknowledgement": "concluded"}}]
 
 
 # This method can be used for executable, archive, and structured data formats.
@@ -120,30 +120,28 @@ def contains_bsi_field(sbom: dict, file_extension: tuple[str, ...], bsi_field: s
     property_name = f"bsi:component:{bsi_field}"
 
     # Adds bsi field with correct value if not already there
-    def add_if_missing(component: dict, value: str) -> None:
+    def set_property(component: dict, value: str) -> None:
         properties = component.setdefault("properties", [])
         if not any(property.get("name") == property_name for property in properties):
             properties.append({"name": property_name, "value": value})
 
     # Check if the main component is an application
-    metadata = sbom.get("metadata")
-    main_component = metadata.get("component")
+    main_component = sbom["metadata"]["component"]
     if main_component.get("type") == "application":
-        add_if_missing(main_component, bsi_value_true)
+        set_property(main_component, bsi_value_true)
 
-    for component in sbom.get("components"):
-        matches = component.get("name").endswith(tuple(file_extension))
-        add_if_missing(component, bsi_value_true if matches else bsi_value_false)
+    for component in sbom["components"]:
+        matches = component.get("name").endswith(file_extension)
+        set_property(component, bsi_value_true if matches else bsi_value_false)
 
 
-def component_filename(sbom: dict):
-    for component in sbom.get("components"):
-        if "properties" not in component:
-            component["properties"] = []
+def component_filename(sbom: dict) -> None:
+    for component in sbom["components"]:
+        properties = component.setdefault("properties", [])
 
         file_property = next(
             (
-                property for property in component["properties"]
+                property for property in properties
                 if property["name"] == "bsi:component:filename"
             ), None
         )
@@ -155,11 +153,10 @@ def component_filename(sbom: dict):
         filename = "No filename found"
 
         # Deriving the filename from the path
-        for property in component["properties"]:
+        for property in properties:
             if "FilePath" in property["name"]:
                 filename = property["value"].split("/")[-1]
                 break
-
 
         if file_property:
             file_property["value"] = filename
